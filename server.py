@@ -82,7 +82,7 @@ class DebtPayment(BaseModel):
     amount: float
     date: str  # "YYYY-MM-DD"
     notes: Optional[str] = ""
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class DebtPaymentCreate(BaseModel):
     amount: float
@@ -101,7 +101,7 @@ class Debt(BaseModel):
     status: str  # "pending" or "paid"
     debt_type: str  # "gave" or "owe"
     payments: Optional[List[DebtPayment]] = Field(default_factory=list)
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
     user_email: Optional[str] = None
 
 class DebtCreate(BaseModel):
@@ -359,22 +359,6 @@ async def delete_expense(expense_id: str, current_user: dict = Depends(get_curre
     return {"message": "Expense deleted successfully"}
 
 
-# ---------- Debt Routes ----------
-@api_router.post("/debts", response_model=Debt)
-async def create_debt(input: DebtCreate, current_user: dict = Depends(get_current_user)):
-    debt_dict = input.model_dump()
-    debt_obj = Debt(
-        **debt_dict,
-        original_amount=debt_dict.get("amount"),
-        payments=[],
-        user_email=current_user["email"]
-    )
-    doc = debt_obj.model_dump()
-    if isinstance(doc.get("timestamp"), str):
-        doc["timestamp"] = datetime.fromisoformat(doc["timestamp"])
-    await db.debts.insert_one(doc)
-    return debt_obj
-
 # ---------- Debt Helpers & Routes ----------
 async def find_debt_by_id_or_object_id(debt_id: str):
     debt = await db.debts.find_one({"id": debt_id})
@@ -477,6 +461,14 @@ async def update_debt(debt_id: str, input: DebtUpdate, current_user: dict = Depe
     # If debt was missing user_email, claim ownership for current user
     if not debt.get("user_email"):
         update_fields["user_email"] = current_user["email"]
+
+    # If amount is updated and original_amount is not explicitly set, synchronize original_amount
+    if "amount" in update_fields and "original_amount" not in update_fields:
+        payments = debt.get("payments") or []
+        if payments:
+            update_fields["original_amount"] = round(float(update_fields["amount"]) + sum(float(p.get("amount", 0)) for p in payments), 2)
+        else:
+            update_fields["original_amount"] = float(update_fields["amount"])
 
     # Guarantee id is preserved
     if not debt.get("id"):
