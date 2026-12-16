@@ -158,6 +158,34 @@ class MonthlyBreakdownItem(BaseModel):
     categories: Dict[str, float]
 
 
+class SavingsGoal(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    target_amount: float
+    emoji: Optional[str] = "🎯"
+    notes: Optional[str] = ""
+    created_at: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
+    user_email: Optional[str] = None
+
+
+class SavingsGoalCreate(BaseModel):
+    secret_code: str
+    name: str
+    target_amount: float
+    emoji: Optional[str] = "🎯"
+    notes: Optional[str] = ""
+
+
+class SavingsGoalUpdate(BaseModel):
+    secret_code: str
+    name: Optional[str] = None
+    target_amount: Optional[float] = None
+    emoji: Optional[str] = None
+    notes: Optional[str] = None
+
+
 class SavingsTransaction(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -166,6 +194,8 @@ class SavingsTransaction(BaseModel):
     amount: float
     date: str  # "YYYY-MM-DD"
     notes: Optional[str] = ""
+    goal_id: Optional[str] = None
+    goal_name: Optional[str] = None
     balance_after: float = 0.0
     timestamp: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
     user_email: Optional[str] = None
@@ -177,6 +207,16 @@ class SavingsTransactionCreate(BaseModel):
     amount: float
     date: str
     notes: Optional[str] = ""
+    goal_id: Optional[str] = None
+
+
+class SavingsTransactionUpdate(BaseModel):
+    secret_code: str
+    tx_type: Optional[str] = None
+    amount: Optional[float] = None
+    date: Optional[str] = None
+    notes: Optional[str] = None
+    goal_id: Optional[str] = ""  # "" means leave unchanged? Let's allow explicit null or ""
 
 
 class SavingsCodeVerify(BaseModel):
@@ -187,6 +227,27 @@ class SavingsCodeSetup(BaseModel):
     secret_code: str
     current_secret_code: Optional[str] = None
     account_password: Optional[str] = None
+
+
+class NoSpendDayCreate(BaseModel):
+    date: str  # "YYYY-MM-DD"
+
+
+class CustomCategoryCreate(BaseModel):
+    name: str
+    emoji: Optional[str] = "🏷️"
+    color: Optional[str] = "#667eea"
+
+
+class CustomCategory(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    emoji: Optional[str] = "🏷️"
+    color: Optional[str] = "#667eea"
+    user_email: Optional[str] = None
+    created_at: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 # ---------- Startup / Shutdown ----------
@@ -202,6 +263,8 @@ async def startup_db_client():
         await db.debts.create_index("id", unique=True)
         await db.limits.create_index("id", unique=True)
         await db.savings_transactions.create_index("id", unique=True)
+        await db.savings_goals.create_index("id", unique=True)
+        await db.categories.create_index("id", unique=True)
     except Exception as e:
         logger.info("Index creation skipped or failed: %s", e)
     
@@ -1002,6 +1065,10 @@ async def _compute_user_savings_summary(user_email: str) -> Dict[str, Any]:
         ]
     }
     docs = await db.savings_transactions.find(query, {"_id": 0}).to_list(length=10000)
+    goal_docs = await db.savings_goals.find(query, {"_id": 0}).to_list(length=500)
+
+    goal_map = {g["id"]: g for g in goal_docs if g.get("id")}
+    goal_totals: Dict[str, float] = {gid: 0.0 for gid in goal_map}
 
     def _sort_key_asc(d: dict):
         ts = d.get("timestamp")
@@ -1021,13 +1088,20 @@ async def _compute_user_savings_summary(user_email: str) -> Dict[str, Any]:
 
     for d in docs:
         amt = round(float(d.get("amount", 0)), 2)
+        gid = d.get("goal_id") or None
         if d.get("tx_type") == "deduct":
             running_balance = round(running_balance - amt, 2)
             total_deducted = round(total_deducted + amt, 2)
+            if gid and gid in goal_totals:
+                goal_totals[gid] = round(goal_totals[gid] - amt, 2)
         else:
             running_balance = round(running_balance + amt, 2)
             total_added = round(total_added + amt, 2)
+            if gid and gid in goal_totals:
+                goal_totals[gid] = round(goal_totals[gid] + amt, 2)
         d["balance_after"] = running_balance
+        d["goal_id"] = gid
+        d["goal_name"] = goal_map[gid]["name"] if gid and gid in goal_map else None
 
         ts = d.get("timestamp")
         if isinstance(ts, str):
@@ -1038,12 +1112,29 @@ async def _compute_user_savings_summary(user_email: str) -> Dict[str, Any]:
         elif not isinstance(ts, datetime):
             d["timestamp"] = datetime.now(timezone.utc)
 
+    enriched_goals = []
+    for g in goal_docs:
+        gid = g["id"]
+        saved_amt = round(max(0.0, goal_totals.get(gid, 0.0)), 2)
+        target_amt = round(float(g.get("target_amount", 0) or 0), 2)
+        pct = round(min(100.0, (saved_amt / target_amt) * 100), 1) if target_amt > 0 else 0.0
+        enriched_goals.append({
+            "id": gid,
+            "name": g.get("name", "Savings Goal"),
+            "target_amount": target_amt,
+            "saved_amount": saved_amt,
+            "progress_pct": pct,
+            "emoji": g.get("emoji", "🎯"),
+            "notes": g.get("notes", ""),
+        })
+
     docs_desc = sorted(docs, key=_sort_key_asc, reverse=True)
     return {
         "balance": round(running_balance, 2),
         "total_added": round(total_added, 2),
         "total_deducted": round(total_deducted, 2),
         "transactions": docs_desc,
+        "goals": enriched_goals,
     }
 
 
@@ -1133,6 +1224,7 @@ async def create_savings_transaction(
         amount=amount,
         date=date_str,
         notes=(input.notes or "").strip(),
+        goal_id=input.goal_id or None,
         balance_after=new_balance,
         user_email=current_user["email"],
     )
@@ -1141,6 +1233,61 @@ async def create_savings_transaction(
         doc["timestamp"] = datetime.fromisoformat(doc["timestamp"])
     await db.savings_transactions.insert_one(doc)
 
+    return await _compute_user_savings_summary(current_user["email"])
+
+
+@api_router.patch("/savings/transactions/{tx_id}")
+async def update_savings_transaction(
+    tx_id: str,
+    input: SavingsTransactionUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    _verify_user_savings_code(current_user, input.secret_code)
+
+    email_norm = (current_user.get("email") or "").strip().lower()
+    tx = await db.savings_transactions.find_one({"id": tx_id})
+    if not tx:
+        raise HTTPException(status_code=404, detail="Savings entry not found")
+
+    tx_email = (tx.get("user_email") or "").strip().lower()
+    if tx_email and email_norm and tx_email != email_norm:
+        raise HTTPException(status_code=403, detail="Not authorized to edit this entry")
+
+    update_fields: Dict[str, Any] = {}
+    new_tx_type = (input.tx_type or tx.get("tx_type", "add")).strip().lower()
+    if new_tx_type not in ("add", "deduct"):
+        raise HTTPException(status_code=400, detail="tx_type must be 'add' or 'deduct'")
+    update_fields["tx_type"] = new_tx_type
+
+    new_amount = round(float(input.amount if input.amount is not None else tx.get("amount", 0)), 2)
+    if new_amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be greater than 0")
+    update_fields["amount"] = new_amount
+
+    if input.date is not None:
+        clean_date = input.date.strip()
+        if clean_date:
+            update_fields["date"] = clean_date
+
+    if input.notes is not None:
+        update_fields["notes"] = input.notes.strip()
+
+    if input.goal_id != "":
+        update_fields["goal_id"] = input.goal_id or None
+
+    # Validate overall balance remains non-negative after edit
+    summary = await _compute_user_savings_summary(current_user["email"])
+    old_amt = float(tx.get("amount", 0))
+    old_effect = -old_amt if tx.get("tx_type") == "deduct" else old_amt
+    new_effect = -new_amount if new_tx_type == "deduct" else new_amount
+    projected_balance = round(summary["balance"] - old_effect + new_effect, 2)
+    if projected_balance < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Edit would make total savings balance negative",
+        )
+
+    await db.savings_transactions.update_one({"id": tx_id}, {"$set": update_fields})
     return await _compute_user_savings_summary(current_user["email"])
 
 
@@ -1165,6 +1312,199 @@ async def delete_savings_transaction(
 
     await db.savings_transactions.delete_one({"id": tx_id})
     return await _compute_user_savings_summary(current_user["email"])
+
+
+@api_router.post("/savings/goals")
+async def create_savings_goal(
+    input: SavingsGoalCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    _verify_user_savings_code(current_user, input.secret_code)
+
+    name = (input.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Goal name is required")
+    target = round(float(input.target_amount), 2)
+    if target <= 0:
+        raise HTTPException(status_code=400, detail="Target amount must be greater than 0")
+
+    goal_obj = SavingsGoal(
+        name=name,
+        target_amount=target,
+        emoji=(input.emoji or "🎯").strip() or "🎯",
+        notes=(input.notes or "").strip(),
+        user_email=current_user["email"],
+    )
+    doc = goal_obj.model_dump()
+    if isinstance(doc.get("created_at"), str):
+        doc["created_at"] = datetime.fromisoformat(doc["created_at"])
+    await db.savings_goals.insert_one(doc)
+    return await _compute_user_savings_summary(current_user["email"])
+
+
+@api_router.patch("/savings/goals/{goal_id}")
+async def update_savings_goal(
+    goal_id: str,
+    input: SavingsGoalUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    _verify_user_savings_code(current_user, input.secret_code)
+
+    email_norm = (current_user.get("email") or "").strip().lower()
+    goal = await db.savings_goals.find_one({"id": goal_id})
+    if not goal:
+        raise HTTPException(status_code=404, detail="Savings goal not found")
+    if goal.get("user_email") and goal["user_email"].strip().lower() != email_norm:
+        raise HTTPException(status_code=403, detail="Not authorized to edit this goal")
+
+    updates: Dict[str, Any] = {}
+    if input.name is not None and input.name.strip():
+        updates["name"] = input.name.strip()
+    if input.target_amount is not None:
+        t = round(float(input.target_amount), 2)
+        if t <= 0:
+            raise HTTPException(status_code=400, detail="Target amount must be greater than 0")
+        updates["target_amount"] = t
+    if input.emoji is not None:
+        updates["emoji"] = input.emoji.strip() or "🎯"
+    if input.notes is not None:
+        updates["notes"] = input.notes.strip()
+
+    if updates:
+        await db.savings_goals.update_one({"id": goal_id}, {"$set": updates})
+    return await _compute_user_savings_summary(current_user["email"])
+
+
+@api_router.delete("/savings/goals/{goal_id}")
+async def delete_savings_goal(
+    goal_id: str,
+    request: Request,
+    secret_code: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+):
+    code = secret_code or request.headers.get("X-Savings-Code") or ""
+    _verify_user_savings_code(current_user, code)
+
+    email_norm = (current_user.get("email") or "").strip().lower()
+    goal = await db.savings_goals.find_one({"id": goal_id})
+    if not goal:
+        raise HTTPException(status_code=404, detail="Savings goal not found")
+    if goal.get("user_email") and goal["user_email"].strip().lower() != email_norm:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this goal")
+
+    await db.savings_goals.delete_one({"id": goal_id})
+    await db.savings_transactions.update_many(
+        {"goal_id": goal_id},
+        {"$set": {"goal_id": None}},
+    )
+    return await _compute_user_savings_summary(current_user["email"])
+
+
+# ---------- Cross-Device Sync: No-Spend Days ----------
+@api_router.get("/no-spend-days")
+async def get_no_spend_days_api(current_user: dict = Depends(get_current_user)):
+    email_norm = (current_user.get("email") or "").strip().lower()
+    docs = await db.no_spend_days.find(
+        {"$or": [{"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}}, {"user_email": current_user["email"]}]},
+        {"_id": 0, "date": 1},
+    ).to_list(length=1000)
+    dates = sorted({d["date"] for d in docs if d.get("date")})
+    return dates[-60:]
+
+
+@api_router.post("/no-spend-days")
+async def add_no_spend_day_api(
+    input: NoSpendDayCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    date_str = (input.date or "").strip()
+    if not date_str:
+        raise HTTPException(status_code=400, detail="Date is required")
+    await db.no_spend_days.update_one(
+        {"user_email": current_user["email"], "date": date_str},
+        {"$set": {"user_email": current_user["email"], "date": date_str, "updated_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+    return await get_no_spend_days_api(current_user)
+
+
+@api_router.delete("/no-spend-days/{date_str}")
+async def remove_no_spend_day_api(
+    date_str: str,
+    current_user: dict = Depends(get_current_user),
+):
+    email_norm = (current_user.get("email") or "").strip().lower()
+    await db.no_spend_days.delete_many({
+        "date": date_str,
+        "$or": [{"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}}, {"user_email": current_user["email"]}],
+    })
+    return await get_no_spend_days_api(current_user)
+
+
+# ---------- Custom Expense Categories ----------
+DEFAULT_CATEGORY_NAMES = {
+    "food", "travel", "shopping", "bills", "entertainment", "healthcare", "education", "other"
+}
+
+
+@api_router.get("/categories", response_model=List[CustomCategory])
+async def get_custom_categories(current_user: dict = Depends(get_current_user)):
+    email_norm = (current_user.get("email") or "").strip().lower()
+    docs = await db.categories.find(
+        {"$or": [{"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}}, {"user_email": current_user["email"]}]},
+        {"_id": 0},
+    ).to_list(length=200)
+    for d in docs:
+        if isinstance(d.get("created_at"), str):
+            try:
+                d["created_at"] = datetime.fromisoformat(d["created_at"])
+            except Exception:
+                d["created_at"] = datetime.now(timezone.utc)
+    return docs
+
+
+@api_router.post("/categories", response_model=CustomCategory)
+async def create_custom_category(
+    input: CustomCategoryCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    name = (input.name or "").strip()
+    if not name or len(name) > 30:
+        raise HTTPException(status_code=400, detail="Category name must be 1 to 30 characters")
+
+    if name.lower() in DEFAULT_CATEGORY_NAMES:
+        raise HTTPException(status_code=400, detail="This is already a built-in category")
+
+    existing = await get_custom_categories(current_user)
+    if any((c.get("name") if isinstance(c, dict) else c.name).strip().lower() == name.lower() for c in existing):
+        raise HTTPException(status_code=400, detail="Category already exists")
+
+    cat_obj = CustomCategory(
+        name=name,
+        emoji=(input.emoji or "🏷️").strip() or "🏷️",
+        color=(input.color or "#667eea").strip() or "#667eea",
+        user_email=current_user["email"],
+    )
+    doc = cat_obj.model_dump()
+    if isinstance(doc.get("created_at"), str):
+        doc["created_at"] = datetime.fromisoformat(doc["created_at"])
+    await db.categories.insert_one(doc)
+    return cat_obj
+
+
+@api_router.delete("/categories/{category_id}")
+async def delete_custom_category(
+    category_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    email_norm = (current_user.get("email") or "").strip().lower()
+    cat = await db.categories.find_one({"id": category_id})
+    if not cat:
+        raise HTTPException(status_code=404, detail="Category not found")
+    if cat.get("user_email") and cat["user_email"].strip().lower() != email_norm:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this category")
+    await db.categories.delete_one({"id": category_id})
+    return {"message": "Category deleted successfully"}
 
 
 # include router and middleware
