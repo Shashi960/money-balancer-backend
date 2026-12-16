@@ -191,6 +191,7 @@ class SavingsTransaction(BaseModel):
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     tx_type: str  # "add" or "deduct"
+    mode: Optional[str] = "online"  # "cash" or "online"
     amount: float
     date: str  # "YYYY-MM-DD"
     notes: Optional[str] = ""
@@ -204,6 +205,7 @@ class SavingsTransaction(BaseModel):
 class SavingsTransactionCreate(BaseModel):
     secret_code: str
     tx_type: str  # "add" or "deduct"
+    mode: Optional[str] = "online"  # "cash" or "online"
     amount: float
     date: str
     notes: Optional[str] = ""
@@ -213,6 +215,7 @@ class SavingsTransactionCreate(BaseModel):
 class SavingsTransactionUpdate(BaseModel):
     secret_code: str
     tx_type: Optional[str] = None
+    mode: Optional[str] = None
     amount: Optional[float] = None
     date: Optional[str] = None
     notes: Optional[str] = None
@@ -1083,20 +1086,35 @@ async def _compute_user_savings_summary(user_email: str) -> Dict[str, Any]:
     docs.sort(key=_sort_key_asc)
 
     running_balance = 0.0
+    cash_balance = 0.0
+    online_balance = 0.0
     total_added = 0.0
     total_deducted = 0.0
 
     for d in docs:
         amt = round(float(d.get("amount", 0)), 2)
         gid = d.get("goal_id") or None
+        tx_mode = (d.get("mode") or "online").strip().lower()
+        if tx_mode not in ("cash", "online"):
+            tx_mode = "online"
+        d["mode"] = tx_mode
+
         if d.get("tx_type") == "deduct":
             running_balance = round(running_balance - amt, 2)
             total_deducted = round(total_deducted + amt, 2)
+            if tx_mode == "cash":
+                cash_balance = round(cash_balance - amt, 2)
+            else:
+                online_balance = round(online_balance - amt, 2)
             if gid and gid in goal_totals:
                 goal_totals[gid] = round(goal_totals[gid] - amt, 2)
         else:
             running_balance = round(running_balance + amt, 2)
             total_added = round(total_added + amt, 2)
+            if tx_mode == "cash":
+                cash_balance = round(cash_balance + amt, 2)
+            else:
+                online_balance = round(online_balance + amt, 2)
             if gid and gid in goal_totals:
                 goal_totals[gid] = round(goal_totals[gid] + amt, 2)
         d["balance_after"] = running_balance
@@ -1129,8 +1147,11 @@ async def _compute_user_savings_summary(user_email: str) -> Dict[str, Any]:
         })
 
     docs_desc = sorted(docs, key=_sort_key_asc, reverse=True)
+    total_sum = round(cash_balance + online_balance, 2)
     return {
-        "balance": round(running_balance, 2),
+        "balance": total_sum,
+        "cash_balance": round(cash_balance, 2),
+        "online_balance": round(online_balance, 2),
         "total_added": round(total_added, 2),
         "total_deducted": round(total_deducted, 2),
         "transactions": docs_desc,
@@ -1199,6 +1220,10 @@ async def create_savings_transaction(
     if tx_type not in ("add", "deduct"):
         raise HTTPException(status_code=400, detail="tx_type must be 'add' or 'deduct'")
 
+    tx_mode = (input.mode or "online").strip().lower()
+    if tx_mode not in ("cash", "online"):
+        raise HTTPException(status_code=400, detail="mode must be 'cash' or 'online'")
+
     amount = round(float(input.amount), 2)
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be greater than 0")
@@ -1208,11 +1233,19 @@ async def create_savings_transaction(
         date_str = datetime.now(IST).strftime("%Y-%m-%d")
 
     summary = await _compute_user_savings_summary(current_user["email"])
-    if tx_type == "deduct" and amount > summary["balance"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Cannot deduct ₹{amount:.2f}: current savings balance is ₹{summary['balance']:.2f}",
-        )
+    if tx_type == "deduct":
+        if amount > summary["balance"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot deduct ₹{amount:.2f}: current total savings is ₹{summary['balance']:.2f}",
+            )
+        bucket_bal = summary["cash_balance"] if tx_mode == "cash" else summary["online_balance"]
+        if amount > bucket_bal:
+            label = "Cash" if tx_mode == "cash" else "Online"
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot deduct ₹{amount:.2f} from {label}: available {label} balance is ₹{bucket_bal:.2f}",
+            )
 
     new_balance = round(
         summary["balance"] + amount if tx_type == "add" else summary["balance"] - amount,
@@ -1221,6 +1254,7 @@ async def create_savings_transaction(
 
     tx_obj = SavingsTransaction(
         tx_type=tx_type,
+        mode=tx_mode,
         amount=amount,
         date=date_str,
         notes=(input.notes or "").strip(),
@@ -1259,6 +1293,14 @@ async def update_savings_transaction(
         raise HTTPException(status_code=400, detail="tx_type must be 'add' or 'deduct'")
     update_fields["tx_type"] = new_tx_type
 
+    old_mode = (tx.get("mode") or "online").strip().lower()
+    if old_mode not in ("cash", "online"):
+        old_mode = "online"
+    new_mode = (input.mode or old_mode).strip().lower()
+    if new_mode not in ("cash", "online"):
+        raise HTTPException(status_code=400, detail="mode must be 'cash' or 'online'")
+    update_fields["mode"] = new_mode
+
     new_amount = round(float(input.amount if input.amount is not None else tx.get("amount", 0)), 2)
     if new_amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be greater than 0")
@@ -1275,7 +1317,7 @@ async def update_savings_transaction(
     if input.goal_id != "":
         update_fields["goal_id"] = input.goal_id or None
 
-    # Validate overall balance remains non-negative after edit
+    # Validate overall and per-mode balances remain non-negative after edit
     summary = await _compute_user_savings_summary(current_user["email"])
     old_amt = float(tx.get("amount", 0))
     old_effect = -old_amt if tx.get("tx_type") == "deduct" else old_amt
@@ -1286,6 +1328,13 @@ async def update_savings_transaction(
             status_code=400,
             detail="Edit would make total savings balance negative",
         )
+
+    proj_cash = summary["cash_balance"] - (old_effect if old_mode == "cash" else 0.0) + (new_effect if new_mode == "cash" else 0.0)
+    proj_online = summary["online_balance"] - (old_effect if old_mode == "online" else 0.0) + (new_effect if new_mode == "online" else 0.0)
+    if round(proj_cash, 2) < 0:
+        raise HTTPException(status_code=400, detail="Edit would make Cash savings balance negative")
+    if round(proj_online, 2) < 0:
+        raise HTTPException(status_code=400, detail="Edit would make Online savings balance negative")
 
     await db.savings_transactions.update_one({"id": tx_id}, {"$set": update_fields})
     return await _compute_user_savings_summary(current_user["email"])
