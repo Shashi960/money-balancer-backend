@@ -15,9 +15,9 @@ import uuid
 from datetime import datetime, timezone, timedelta
 
 try:
-    from backend.auth import get_current_user, router as auth_router
+    from backend.auth import get_current_user, verify_password, get_password_hash, router as auth_router
 except ImportError:
-    from auth import get_current_user, router as auth_router
+    from auth import get_current_user, verify_password, get_password_hash, router as auth_router
 
 ROOT_DIR = Path(__file__).parent
 # load_dotenv(ROOT_DIR / ".env")   # disable for Render
@@ -158,6 +158,37 @@ class MonthlyBreakdownItem(BaseModel):
     categories: Dict[str, float]
 
 
+class SavingsTransaction(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    tx_type: str  # "add" or "deduct"
+    amount: float
+    date: str  # "YYYY-MM-DD"
+    notes: Optional[str] = ""
+    balance_after: float = 0.0
+    timestamp: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
+    user_email: Optional[str] = None
+
+
+class SavingsTransactionCreate(BaseModel):
+    secret_code: str
+    tx_type: str  # "add" or "deduct"
+    amount: float
+    date: str
+    notes: Optional[str] = ""
+
+
+class SavingsCodeVerify(BaseModel):
+    secret_code: str
+
+
+class SavingsCodeSetup(BaseModel):
+    secret_code: str
+    current_secret_code: Optional[str] = None
+    account_password: Optional[str] = None
+
+
 # ---------- Startup / Shutdown ----------
 @app.on_event("startup")
 async def startup_db_client():
@@ -170,6 +201,7 @@ async def startup_db_client():
         await db.expenses.create_index("id", unique=True)
         await db.debts.create_index("id", unique=True)
         await db.limits.create_index("id", unique=True)
+        await db.savings_transactions.create_index("id", unique=True)
     except Exception as e:
         logger.info("Index creation skipped or failed: %s", e)
     
@@ -947,6 +979,192 @@ async def get_pending_sms(current_user: dict = Depends(get_current_user)):
 async def delete_pending_sms(sms_id: str, current_user: dict = Depends(get_current_user)):
     await db.pending_sms.delete_one({"id": sms_id})
     return {"message": "Pending SMS removed"}
+
+
+# ---------- My Savings (Secret Code Protected Vault) ----------
+def _verify_user_savings_code(user_doc: dict, secret_code: str):
+    code_hash = user_doc.get("savings_code_hash")
+    if not code_hash:
+        raise HTTPException(
+            status_code=400,
+            detail="Secret savings code has not been set up yet",
+        )
+    if not secret_code or not verify_password(secret_code.strip(), code_hash):
+        raise HTTPException(status_code=403, detail="Incorrect secret code")
+
+
+async def _compute_user_savings_summary(user_email: str) -> Dict[str, Any]:
+    email_norm = (user_email or "").strip().lower()
+    query = {
+        "$or": [
+            {"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}},
+            {"user_email": user_email},
+        ]
+    }
+    docs = await db.savings_transactions.find(query, {"_id": 0}).to_list(length=10000)
+
+    def _sort_key_asc(d: dict):
+        ts = d.get("timestamp")
+        if isinstance(ts, datetime):
+            ts_iso = ts.isoformat()
+        elif isinstance(ts, str):
+            ts_iso = ts
+        else:
+            ts_iso = ""
+        return (d.get("date", ""), ts_iso)
+
+    docs.sort(key=_sort_key_asc)
+
+    running_balance = 0.0
+    total_added = 0.0
+    total_deducted = 0.0
+
+    for d in docs:
+        amt = round(float(d.get("amount", 0)), 2)
+        if d.get("tx_type") == "deduct":
+            running_balance = round(running_balance - amt, 2)
+            total_deducted = round(total_deducted + amt, 2)
+        else:
+            running_balance = round(running_balance + amt, 2)
+            total_added = round(total_added + amt, 2)
+        d["balance_after"] = running_balance
+
+        ts = d.get("timestamp")
+        if isinstance(ts, str):
+            try:
+                d["timestamp"] = datetime.fromisoformat(ts)
+            except Exception:
+                d["timestamp"] = datetime.now(timezone.utc)
+        elif not isinstance(ts, datetime):
+            d["timestamp"] = datetime.now(timezone.utc)
+
+    docs_desc = sorted(docs, key=_sort_key_asc, reverse=True)
+    return {
+        "balance": round(running_balance, 2),
+        "total_added": round(total_added, 2),
+        "total_deducted": round(total_deducted, 2),
+        "transactions": docs_desc,
+    }
+
+
+@api_router.get("/savings/status")
+async def get_savings_status(current_user: dict = Depends(get_current_user)):
+    return {
+        "has_secret_code": bool(current_user.get("savings_code_hash")),
+    }
+
+
+@api_router.post("/savings/setup-code")
+async def setup_savings_code(
+    input: SavingsCodeSetup,
+    current_user: dict = Depends(get_current_user),
+):
+    new_code = (input.secret_code or "").strip()
+    if len(new_code) < 4:
+        raise HTTPException(
+            status_code=400,
+            detail="Secret code must be at least 4 characters long",
+        )
+
+    existing_hash = current_user.get("savings_code_hash")
+    if existing_hash:
+        verified = False
+        if input.current_secret_code and verify_password(input.current_secret_code.strip(), existing_hash):
+            verified = True
+        elif input.account_password and verify_password(input.account_password, current_user.get("password", "")):
+            verified = True
+
+        if not verified:
+            raise HTTPException(
+                status_code=403,
+                detail="Provide your current secret code or account login password to update it",
+            )
+
+    new_hash = get_password_hash(new_code)
+    await db.users.update_one(
+        {"email": current_user["email"]},
+        {"$set": {"savings_code_hash": new_hash}},
+    )
+    return {"message": "Secret savings code saved successfully", "has_secret_code": True}
+
+
+@api_router.post("/savings/unlock")
+async def unlock_savings(
+    input: SavingsCodeVerify,
+    current_user: dict = Depends(get_current_user),
+):
+    _verify_user_savings_code(current_user, input.secret_code)
+    return await _compute_user_savings_summary(current_user["email"])
+
+
+@api_router.post("/savings/transactions")
+async def create_savings_transaction(
+    input: SavingsTransactionCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    _verify_user_savings_code(current_user, input.secret_code)
+
+    tx_type = (input.tx_type or "").strip().lower()
+    if tx_type not in ("add", "deduct"):
+        raise HTTPException(status_code=400, detail="tx_type must be 'add' or 'deduct'")
+
+    amount = round(float(input.amount), 2)
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be greater than 0")
+
+    date_str = (input.date or "").strip()
+    if not date_str:
+        date_str = datetime.now(IST).strftime("%Y-%m-%d")
+
+    summary = await _compute_user_savings_summary(current_user["email"])
+    if tx_type == "deduct" and amount > summary["balance"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot deduct ₹{amount:.2f}: current savings balance is ₹{summary['balance']:.2f}",
+        )
+
+    new_balance = round(
+        summary["balance"] + amount if tx_type == "add" else summary["balance"] - amount,
+        2,
+    )
+
+    tx_obj = SavingsTransaction(
+        tx_type=tx_type,
+        amount=amount,
+        date=date_str,
+        notes=(input.notes or "").strip(),
+        balance_after=new_balance,
+        user_email=current_user["email"],
+    )
+    doc = tx_obj.model_dump()
+    if isinstance(doc.get("timestamp"), str):
+        doc["timestamp"] = datetime.fromisoformat(doc["timestamp"])
+    await db.savings_transactions.insert_one(doc)
+
+    return await _compute_user_savings_summary(current_user["email"])
+
+
+@api_router.delete("/savings/transactions/{tx_id}")
+async def delete_savings_transaction(
+    tx_id: str,
+    request: Request,
+    secret_code: Optional[str] = Query(None),
+    current_user: dict = Depends(get_current_user),
+):
+    code = secret_code or request.headers.get("X-Savings-Code") or ""
+    _verify_user_savings_code(current_user, code)
+
+    email_norm = (current_user.get("email") or "").strip().lower()
+    tx = await db.savings_transactions.find_one({"id": tx_id})
+    if not tx:
+        raise HTTPException(status_code=404, detail="Savings entry not found")
+
+    tx_email = (tx.get("user_email") or "").strip().lower()
+    if tx_email and email_norm and tx_email != email_norm:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this entry")
+
+    await db.savings_transactions.delete_one({"id": tx_id})
+    return await _compute_user_savings_summary(current_user["email"])
 
 
 # include router and middleware
