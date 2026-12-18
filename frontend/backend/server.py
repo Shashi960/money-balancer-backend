@@ -253,6 +253,39 @@ class CustomCategory(BaseModel):
     created_at: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+class FinanceNote(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    title: str
+    content: Optional[str] = ""
+    amount: Optional[float] = None
+    tag: Optional[str] = "General"
+    date: Optional[str] = ""
+    pinned: Optional[bool] = False
+    timestamp: Optional[datetime] = Field(default_factory=lambda: datetime.now(timezone.utc))
+    user_email: Optional[str] = None
+
+
+class FinanceNoteCreate(BaseModel):
+    title: str
+    content: Optional[str] = ""
+    amount: Optional[float] = None
+    tag: Optional[str] = "General"
+    date: Optional[str] = ""
+    pinned: Optional[bool] = False
+
+
+class FinanceNoteUpdate(BaseModel):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    amount: Optional[float] = None
+    clear_amount: Optional[bool] = False
+    tag: Optional[str] = None
+    date: Optional[str] = None
+    pinned: Optional[bool] = None
+
+
 # ---------- Startup / Shutdown ----------
 @app.on_event("startup")
 async def startup_db_client():
@@ -268,6 +301,7 @@ async def startup_db_client():
         await db.savings_transactions.create_index("id", unique=True)
         await db.savings_goals.create_index("id", unique=True)
         await db.categories.create_index("id", unique=True)
+        await db.notes.create_index("id", unique=True)
     except Exception as e:
         logger.info("Index creation skipped or failed: %s", e)
     
@@ -1629,6 +1663,134 @@ async def delete_custom_category(
         raise HTTPException(status_code=403, detail="Not authorized to delete this category")
     await db.categories.update_one({"id": category_id}, {"$set": {"deleted": True}})
     return {"message": "Category deleted successfully"}
+
+
+# ---------- Financial Notes & Lists ----------
+@api_router.get("/notes", response_model=List[FinanceNote])
+async def get_notes(current_user: dict = Depends(get_current_user)):
+    email_norm = (current_user.get("email") or "").strip().lower()
+    query = {
+        "$or": [
+            {"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}},
+            {"user_email": current_user["email"]},
+        ]
+    }
+    docs = await db.notes.find(query, {"_id": 0}).to_list(length=1000)
+    for d in docs:
+        ts = d.get("timestamp")
+        if isinstance(ts, str):
+            try:
+                d["timestamp"] = datetime.fromisoformat(ts)
+            except Exception:
+                d["timestamp"] = datetime.now(timezone.utc)
+        elif not isinstance(ts, datetime):
+            d["timestamp"] = datetime.now(timezone.utc)
+
+    docs.sort(
+        key=lambda x: (
+            1 if x.get("pinned") else 0,
+            x.get("date", "") or "",
+            str(x.get("timestamp", "")),
+        ),
+        reverse=True,
+    )
+    return docs
+
+
+@api_router.post("/notes", response_model=FinanceNote)
+async def create_note(
+    input: FinanceNoteCreate,
+    current_user: dict = Depends(get_current_user),
+):
+    title = (input.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Title is required")
+
+    amount_val = round(float(input.amount), 2) if input.amount is not None else None
+    date_str = (input.date or "").strip() or datetime.now(IST).strftime("%Y-%m-%d")
+
+    note_obj = FinanceNote(
+        title=title,
+        content=(input.content or "").strip(),
+        amount=amount_val,
+        tag=(input.tag or "General").strip() or "General",
+        date=date_str,
+        pinned=bool(input.pinned),
+        user_email=current_user["email"],
+    )
+    doc = note_obj.model_dump()
+    if isinstance(doc.get("timestamp"), str):
+        doc["timestamp"] = datetime.fromisoformat(doc["timestamp"])
+    await db.notes.insert_one(doc)
+    return note_obj
+
+
+@api_router.patch("/notes/{note_id}", response_model=FinanceNote)
+async def update_note(
+    note_id: str,
+    input: FinanceNoteUpdate,
+    current_user: dict = Depends(get_current_user),
+):
+    email_norm = (current_user.get("email") or "").strip().lower()
+    note = await db.notes.find_one({"id": note_id})
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found")
+    if note.get("user_email") and note["user_email"].strip().lower() != email_norm:
+        raise HTTPException(status_code=403, detail="Not authorized to edit this note")
+
+    updates: Dict[str, Any] = {}
+    if input.title is not None:
+        clean_title = input.title.strip()
+        if not clean_title:
+            raise HTTPException(status_code=400, detail="Title cannot be empty")
+        updates["title"] = clean_title
+    if input.content is not None:
+        updates["content"] = input.content.strip()
+    if input.clear_amount:
+        updates["amount"] = None
+    elif input.amount is not None:
+        updates["amount"] = round(float(input.amount), 2)
+    if input.tag is not None:
+        updates["tag"] = input.tag.strip() or "General"
+    if input.date is not None:
+        updates["date"] = input.date.strip()
+    if input.pinned is not None:
+        updates["pinned"] = bool(input.pinned)
+
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields provided for update")
+
+    result = await db.notes.find_one_and_update(
+        {"id": note_id},
+        {"$set": updates},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not result:
+        raise HTTPException(status_code=404, detail="Note not found")
+    result.pop("_id", None)
+    if isinstance(result.get("timestamp"), str):
+        try:
+            result["timestamp"] = datetime.fromisoformat(result["timestamp"])
+        except Exception:
+            result["timestamp"] = datetime.now(timezone.utc)
+    elif not isinstance(result.get("timestamp"), datetime):
+        result["timestamp"] = datetime.now(timezone.utc)
+    return result
+
+
+@api_router.delete("/notes/{note_id}")
+async def delete_note(
+    note_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    email_norm = (current_user.get("email") or "").strip().lower()
+    note = await db.notes.find_one({"id": note_id})
+    if not note:
+        raise HTTPException(status_code=404, detail="Note not found")
+    if note.get("user_email") and note["user_email"].strip().lower() != email_norm:
+        raise HTTPException(status_code=403, detail="Not authorized to delete this note")
+    await db.notes.delete_one({"id": note_id})
+    return {"message": "Note deleted successfully"}
 
 
 # include router and middleware
