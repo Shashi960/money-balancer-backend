@@ -1496,20 +1496,74 @@ DEFAULT_CATEGORY_NAMES = {
 }
 
 
+def _infer_custom_category_style(name: str):
+    low = name.lower()
+    if any(w in low for w in ["donat", "charity", "gift"]):
+        return ("🎁", "#ec4899")
+    if any(w in low for w in ["gadget", "electronic", "tech", "laptop", "phone"]):
+        return ("💻", "#06b6d4")
+    if any(w in low for w in ["rent", "home", "house", "pg"]):
+        return ("🏠", "#8b5cf6")
+    if any(w in low for w in ["gym", "fit", "sport"]):
+        return ("🏋️", "#10b981")
+    return ("🏷️", "#667eea")
+
+
 @api_router.get("/categories", response_model=List[CustomCategory])
 async def get_custom_categories(current_user: dict = Depends(get_current_user)):
     email_norm = (current_user.get("email") or "").strip().lower()
-    docs = await db.categories.find(
-        {"$or": [{"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}}, {"user_email": current_user["email"]}]},
-        {"_id": 0},
-    ).to_list(length=200)
-    for d in docs:
+    user_filter = {
+        "$or": [
+            {"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}},
+            {"user_email": current_user["email"]},
+        ]
+    }
+    docs = await db.categories.find(user_filter, {"_id": 0}).to_list(length=200)
+    known_lower = {
+        str(d.get("name", "")).strip().lower()
+        for d in docs
+        if d.get("name")
+    }
+
+    # Recover any custom category names already saved on the user's expenses across devices
+    expense_cats = await db.expenses.distinct("category", {
+        "$or": [
+            {"user_email": current_user["email"]},
+            {"user_email": {"$exists": False}},
+        ]
+    })
+    for raw_cat in expense_cats:
+        clean_cat = str(raw_cat or "").strip()
+        if not clean_cat:
+            continue
+        low = clean_cat.lower()
+        if low in DEFAULT_CATEGORY_NAMES or low in known_lower:
+            continue
+        emoji, color = _infer_custom_category_style(clean_cat)
+        recovered = CustomCategory(
+            name=clean_cat,
+            emoji=emoji,
+            color=color,
+            user_email=current_user["email"],
+        )
+        rec_doc = recovered.model_dump()
+        if isinstance(rec_doc.get("created_at"), str):
+            rec_doc["created_at"] = datetime.fromisoformat(rec_doc["created_at"])
+        try:
+            await db.categories.insert_one(dict(rec_doc))
+            docs.append(rec_doc)
+            known_lower.add(low)
+        except Exception:
+            pass
+
+    active_docs = [d for d in docs if not d.get("deleted")]
+    for d in active_docs:
         if isinstance(d.get("created_at"), str):
             try:
                 d["created_at"] = datetime.fromisoformat(d["created_at"])
             except Exception:
                 d["created_at"] = datetime.now(timezone.utc)
-    return docs
+    return active_docs
 
 
 @api_router.post("/categories", response_model=CustomCategory)
@@ -1524,9 +1578,30 @@ async def create_custom_category(
     if name.lower() in DEFAULT_CATEGORY_NAMES:
         raise HTTPException(status_code=400, detail="This is already a built-in category")
 
-    existing = await get_custom_categories(current_user)
-    if any((c.get("name") if isinstance(c, dict) else c.name).strip().lower() == name.lower() for c in existing):
-        raise HTTPException(status_code=400, detail="Category already exists")
+    email_norm = (current_user.get("email") or "").strip().lower()
+    all_user_docs = await db.categories.find(
+        {"$or": [{"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}}, {"user_email": current_user["email"]}]},
+    ).to_list(length=200)
+
+    matched = next(
+        (d for d in all_user_docs if str(d.get("name", "")).strip().lower() == name.lower()),
+        None,
+    )
+    if matched:
+        if not matched.get("deleted"):
+            raise HTTPException(status_code=400, detail="Category already exists")
+        # Restore soft-deleted category
+        emoji = (input.emoji or "🏷️").strip() or "🏷️"
+        color = (input.color or "#667eea").strip() or "#667eea"
+        await db.categories.update_one(
+            {"id": matched["id"]},
+            {"$set": {"name": name, "emoji": emoji, "color": color, "deleted": False}},
+        )
+        matched["name"] = name
+        matched["emoji"] = emoji
+        matched["color"] = color
+        matched.pop("_id", None)
+        return CustomCategory(**matched)
 
     cat_obj = CustomCategory(
         name=name,
@@ -1552,7 +1627,7 @@ async def delete_custom_category(
         raise HTTPException(status_code=404, detail="Category not found")
     if cat.get("user_email") and cat["user_email"].strip().lower() != email_norm:
         raise HTTPException(status_code=403, detail="Not authorized to delete this category")
-    await db.categories.delete_one({"id": category_id})
+    await db.categories.update_one({"id": category_id}, {"$set": {"deleted": True}})
     return {"message": "Category deleted successfully"}
 
 
