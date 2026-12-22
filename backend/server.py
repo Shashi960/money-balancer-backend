@@ -345,6 +345,43 @@ async def shutdown_db_client():
         logger.info("MongoDB connection closed.")
 
 
+# ---------- User Data Isolation Helpers ----------
+# Un-owned legacy records created prior to multi-user auth belong strictly to the original accounts
+LEGACY_OWNER_ACCOUNTS = {"shashi789", "shashi68"}
+
+
+def _is_legacy_owner(current_user: dict) -> bool:
+    return (current_user.get("email") or "").strip().lower() in LEGACY_OWNER_ACCOUNTS
+
+
+def _build_user_data_query(
+    current_user: dict,
+    include_empty_strings: bool = False,
+) -> Dict[str, Any]:
+    email = (current_user.get("email") or "").strip()
+    email_norm = email.lower()
+    clauses: List[Dict[str, Any]] = [
+        {"user_email": email},
+        {"user_email": {"$regex": f"^{re.escape(email_norm)}$", "$options": "i"}},
+    ]
+    if _is_legacy_owner(current_user):
+        clauses.append({"user_email": {"$exists": False}})
+        clauses.append({"user_email": None})
+        if include_empty_strings:
+            clauses.append({"user_email": ""})
+    return {"$or": clauses}
+
+
+def _check_doc_ownership(doc: dict, current_user: dict, action: str = "modify") -> None:
+    doc_email = (doc.get("user_email") or "").strip().lower()
+    current_email = (current_user.get("email") or "").strip().lower()
+    if doc_email:
+        if doc_email != current_email:
+            raise HTTPException(status_code=403, detail=f"Not authorized to {action} this item")
+    elif not _is_legacy_owner(current_user):
+        raise HTTPException(status_code=403, detail=f"Not authorized to {action} this item")
+
+
 # ---------- Expense Routes ----------
 @api_router.post("/expenses", response_model=Expense)
 async def create_expense(input: ExpenseCreate, current_user: dict = Depends(get_current_user)):
@@ -366,12 +403,7 @@ async def get_expenses(
     month: Optional[str] = None,
     current_user: dict = Depends(get_current_user)
 ):
-    query: Dict[str, Any] = {
-        "$or": [
-            {"user_email": current_user["email"]},
-            {"user_email": {"$exists": False}}
-        ]
-    }
+    query: Dict[str, Any] = _build_user_data_query(current_user)
     # 1. Custom Date range filter (highest priority)
     if from_date and to_date:
         query["date"] = {"$gte": from_date, "$lte": to_date}
@@ -414,12 +446,7 @@ async def get_expenses(
 
 @api_router.get("/monthly-summary", response_model=List[MonthlyBreakdownItem])
 async def get_monthly_summary(current_user: dict = Depends(get_current_user)):
-    query = {
-        "$or": [
-            {"user_email": current_user["email"]},
-            {"user_email": {"$exists": False}}
-        ]
-    }
+    query = _build_user_data_query(current_user)
     docs = await db.expenses.find(query, {"_id": 0}).to_list(length=10000)
     monthly_map: Dict[str, Dict[str, Any]] = {}
 
@@ -456,8 +483,7 @@ async def update_expense(expense_id: str, input: ExpenseCreate, current_user: di
     if not expense:
         raise HTTPException(status_code=404, detail="Expense not found")
     
-    if expense.get("user_email") and expense.get("user_email") != current_user["email"]:
-        raise HTTPException(status_code=403, detail="Not authorized to edit this expense")
+    _check_doc_ownership(expense, current_user, "edit")
 
     expense_dict = input.model_dump()
     expense_dict["user_email"] = current_user["email"]
@@ -482,8 +508,7 @@ async def delete_expense(expense_id: str, current_user: dict = Depends(get_curre
     if not expense:
         raise HTTPException(status_code=404, detail="Expense not found")
     
-    if expense.get("user_email") and expense.get("user_email") != current_user["email"]:
-        raise HTTPException(status_code=403, detail="Not authorized to delete this expense")
+    _check_doc_ownership(expense, current_user, "delete")
 
     result = await db.expenses.delete_one({"id": expense_id})
     if result.deleted_count == 0:
@@ -510,10 +535,7 @@ async def find_debt_by_id_or_object_id(debt_id: str):
     return None
 
 def check_debt_authorization(debt: dict, current_user: dict):
-    debt_user_email = (debt.get("user_email") or "").strip().lower()
-    current_email = (current_user.get("email") or "").strip().lower()
-    if debt_user_email and current_email and debt_user_email != current_email:
-        raise HTTPException(status_code=403, detail="Not authorized to edit this debt")
+    _check_doc_ownership(debt, current_user, "edit")
 
 @api_router.post("/debts", response_model=Debt)
 async def create_debt(input: DebtCreate, current_user: dict = Depends(get_current_user)):
@@ -532,15 +554,7 @@ async def create_debt(input: DebtCreate, current_user: dict = Depends(get_curren
 
 @api_router.get("/debts", response_model=List[Debt])
 async def get_debts(current_user: dict = Depends(get_current_user)):
-    user_email = (current_user.get("email") or "").strip().lower()
-    query = {
-        "$or": [
-            {"user_email": {"$regex": f"^{re.escape(user_email)}$", "$options": "i"}},
-            {"user_email": {"$exists": False}},
-            {"user_email": None},
-            {"user_email": ""},
-        ]
-    }
+    query = _build_user_data_query(current_user, include_empty_strings=True)
     docs = await db.debts.find(query).to_list(length=10000)
     for d in docs:
         # Guarantee stable 'id' exists in document and in MongoDB
@@ -797,7 +811,11 @@ async def get_limit(current_user: dict = Depends(get_current_user)):
     limit_id = f"limit_{current_user['email']}"
     limit = await db.limits.find_one({"id": limit_id}, {"_id": 0})
     if not limit:
-        legacy_limit = await db.limits.find_one({"id": "limit_settings"}, {"_id": 0})
+        legacy_limit = (
+            await db.limits.find_one({"id": "limit_settings"}, {"_id": 0})
+            if _is_legacy_owner(current_user)
+            else None
+        )
         if legacy_limit:
             return Limit(
                 id=limit_id,
@@ -821,12 +839,7 @@ async def get_summary(current_user: dict = Depends(get_current_user)):
     month_start = now.replace(day=1)
     month_start_date = month_start.strftime("%Y-%m-%d")
 
-    expense_query = {
-        "$or": [
-            {"user_email": current_user["email"]},
-            {"user_email": {"$exists": False}}
-        ]
-    }
+    expense_query = _build_user_data_query(current_user)
     all_expenses = await db.expenses.find(expense_query, {"_id": 0}).to_list(length=10000)
 
     total_today = sum(e["amount"] for e in all_expenses if e.get("date") == today_date)
@@ -835,7 +848,7 @@ async def get_summary(current_user: dict = Depends(get_current_user)):
 
     limit_id = f"limit_{current_user['email']}"
     limit = await db.limits.find_one({"id": limit_id}, {"_id": 0})
-    if not limit:
+    if not limit and _is_legacy_owner(current_user):
         limit = await db.limits.find_one({"id": "limit_settings"}, {"_id": 0})
 
     if not limit:
@@ -864,12 +877,7 @@ async def get_summary(current_user: dict = Depends(get_current_user)):
         elif monthly_percent >= 80:
             monthly_warning = "yellow"
 
-    debt_query = {
-        "$or": [
-            {"user_email": current_user["email"]},
-            {"user_email": {"$exists": False}}
-        ]
-    }
+    debt_query = _build_user_data_query(current_user, include_empty_strings=True)
     all_debts = await db.debts.find(debt_query, {"_id": 0}).to_list(length=10000)
     money_gave = sum(d["amount"] for d in all_debts if d.get("debt_type") == "gave" and d.get("status") == "pending")
     money_owe = sum(d["amount"] for d in all_debts if d.get("debt_type") == "owe" and d.get("status") == "pending")
@@ -1064,12 +1072,12 @@ async def receive_sms_webhook(
 
 @api_router.get("/pending-sms")
 async def get_pending_sms(current_user: dict = Depends(get_current_user)):
+    user_q = _build_user_data_query(current_user)
     query = {
-        "status": "pending",
-        "$or": [
-            {"user_email": current_user["email"]},
-            {"user_email": {"$exists": False}},
-        ],
+        "$and": [
+            {"status": "pending"},
+            user_q,
+        ]
     }
     items = await db.pending_sms.find(query, {"_id": 0}).sort("created_at", -1).to_list(length=100)
     return items
@@ -1077,6 +1085,9 @@ async def get_pending_sms(current_user: dict = Depends(get_current_user)):
 
 @api_router.delete("/pending-sms/{sms_id}")
 async def delete_pending_sms(sms_id: str, current_user: dict = Depends(get_current_user)):
+    item = await db.pending_sms.find_one({"id": sms_id})
+    if item:
+        _check_doc_ownership(item, current_user, "delete")
     await db.pending_sms.delete_one({"id": sms_id})
     return {"message": "Pending SMS removed"}
 
@@ -1560,12 +1571,7 @@ async def get_custom_categories(current_user: dict = Depends(get_current_user)):
     }
 
     # Recover any custom category names already saved on the user's expenses across devices
-    expense_cats = await db.expenses.distinct("category", {
-        "$or": [
-            {"user_email": current_user["email"]},
-            {"user_email": {"$exists": False}},
-        ]
-    })
+    expense_cats = await db.expenses.distinct("category", _build_user_data_query(current_user))
     for raw_cat in expense_cats:
         clean_cat = str(raw_cat or "").strip()
         if not clean_cat:
