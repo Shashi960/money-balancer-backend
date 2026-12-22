@@ -1,5 +1,6 @@
 # backend/auth.py
 import os
+import re
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -7,7 +8,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm, OAuth2PasswordBearer
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel
 from passlib.context import CryptContext
 from jose import jwt, JWTError
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -24,12 +25,12 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 # Pydantic models
 class UserIn(BaseModel):
-    email: EmailStr
+    email: str
     password: str
     full_name: Optional[str] = None
 
 class UserOut(BaseModel):
-    email: EmailStr
+    email: str
     full_name: Optional[str] = None
 
 class Token(BaseModel):
@@ -61,24 +62,52 @@ async def get_db(request: Request):
         raise HTTPException(status_code=500, detail="Database connection not initialized")
     return db
 
-# register endpoint
+# register endpoint (supports both email addresses and usernames)
 @router.post("/register", response_model=UserOut)
 async def register(user: UserIn, db: AsyncIOMotorDatabase = Depends(get_db)):
+    identifier = (user.email or "").strip()
+    if len(identifier) < 3:
+        raise HTTPException(
+            status_code=400,
+            detail="Username or email must be at least 3 characters long",
+        )
+    if any(ch.isspace() for ch in identifier):
+        raise HTTPException(
+            status_code=400,
+            detail="Username or email cannot contain spaces",
+        )
+    if not user.password or len(user.password) < 4:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be at least 4 characters long",
+        )
+
     users_col = db.users
-    # check existing
-    existing = await users_col.find_one({"email": user.email})
+    existing = await users_col.find_one({
+        "$or": [
+            {"email": identifier},
+            {"email": {"$regex": f"^{re.escape(identifier)}$", "$options": "i"}},
+        ]
+    })
     if existing:
-        raise HTTPException(status_code=400, detail="Email already registered")
+        raise HTTPException(status_code=400, detail="Username or email already registered")
+
     hashed = get_password_hash(user.password)
-    doc = {"email": user.email, "password": hashed, "full_name": user.full_name}
+    clean_name = user.full_name.strip() if user.full_name else None
+    doc = {"email": identifier, "password": hashed, "full_name": clean_name}
     await users_col.insert_one(doc)
-    return {"email": user.email, "full_name": user.full_name}
+    return {"email": identifier, "full_name": clean_name}
 
 # login endpoint (OAuth2PasswordRequestForm compatible)
 @router.post("/login", response_model=Token)
 async def login(form_data: OAuth2PasswordRequestForm = Depends(), db: AsyncIOMotorDatabase = Depends(get_db)):
     users_col = db.users
-    user_doc = await users_col.find_one({"email": form_data.username})
+    clean_username = (form_data.username or "").strip()
+    user_doc = await users_col.find_one({"email": clean_username})
+    if not user_doc and clean_username:
+        user_doc = await users_col.find_one(
+            {"email": {"$regex": f"^{re.escape(clean_username)}$", "$options": "i"}}
+        )
     if not user_doc:
         raise HTTPException(status_code=400, detail="Incorrect username or password")
     if not verify_password(form_data.password, user_doc.get("password")):
@@ -122,4 +151,3 @@ async def change_password(req_data: ChangePasswordRequest, current_user: dict = 
         {"$set": {"password": new_hashed}}
     )
     return {"message": "Password updated successfully"}
-
